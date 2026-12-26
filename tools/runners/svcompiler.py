@@ -33,6 +33,10 @@ class svcompiler(BaseRunner):
         }[mode]
         self.cmd = [self.executable, command]
 
+        if mode == 'elaboration':
+            # Only report problems, without printing the hierarchy.
+            self.cmd.append('--quiet')
+
         top = params['top_module'].strip()
         if mode == 'elaboration' and top:
             self.cmd += ['--top', top]
