@@ -9,6 +9,7 @@
 #
 # SPDX-License-Identifier: ISC
 
+import os
 import shlex
 
 from BaseRunner import BaseRunner
@@ -36,6 +37,11 @@ class svcompiler(BaseRunner):
         if mode == 'elaboration':
             # Only report problems, without printing the hierarchy.
             self.cmd.append('--quiet')
+
+        if mode != 'preprocessing':
+            # Many tests start with the same UVM package.
+            cache = os.path.join(os.environ['OUT_DIR'], 'cache', 'svcompiler')
+            self.cmd += ['--cache', os.path.abspath(cache)]
 
         top = params['top_module'].strip()
         if mode == 'elaboration' and top:
