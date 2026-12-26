@@ -9,6 +9,8 @@
 #
 # SPDX-License-Identifier: ISC
 
+import shlex
+
 from BaseRunner import BaseRunner
 
 
@@ -40,5 +42,7 @@ class svcompiler(BaseRunner):
 
         for define in params['defines']:
             self.cmd += ['-D', define]
+
+        self.cmd += shlex.split(params.get('runner_svcompiler_flags', ''))
 
         self.cmd += params['files']
