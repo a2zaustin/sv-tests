@@ -7,7 +7,7 @@
 # SPDX-License-Identifier: ISC
 
 
-name: veer-eh1
+name: veer-eh1-sim
 description: Full VeeR EH1 core test
 top_module: tb_top
 tags: veer-eh1

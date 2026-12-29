@@ -1,0 +1,26 @@
+--- a/vendor/pulp-platform/obi/src/obi_atop_resolver.sv
++++ b/vendor/pulp-platform/obi/src/obi_atop_resolver.sv
+@@ -437,4 +437,4 @@
+   if (SbrPortObiCfg.DataWidth != 32 || MgrPortObiCfg.DataWidth != 32) begin : gen_datawidth_err
+     $error($sformatf({"Module currently only supports DataWidth = 32. ",
+-      "DataWidth is currently set to: %0d"}, DataWidth));
++      "Sbr and Mgr DataWidth: %0d, %0d"}, SbrPortObiCfg.DataWidth, MgrPortObiCfg.DataWidth));
+   end
+--- a/corev_apu/fpga/src/axi2apb/src/axi2apb_wrap.sv
++++ b/corev_apu/fpga/src/axi2apb/src/axi2apb_wrap.sv
+@@ -23,3 +23,3 @@
+     AXI_BUS.Slave   axi_slave,
+-    APB_BUS.Master  apb_master
++    APB.Master      apb_master
+ );
+--- a/corev_apu/tb/rvfi_tracer.sv
++++ b/corev_apu/tb/rvfi_tracer.sv
+@@ -75,7 +75,7 @@
++  logic [31:0] cycles;
+   final begin
+     $display("*** [rvfi_tracer] INFO: Simulation terminated after %d cycles!\n", cycles);
+     $fclose(f);
+   end
+ 
+-  logic [31:0] cycles;
+   // Generate the trace based on RVFI

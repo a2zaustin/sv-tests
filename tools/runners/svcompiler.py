@@ -11,6 +11,7 @@
 
 import os
 import shlex
+import subprocess
 
 from BaseRunner import BaseRunner
 
@@ -37,6 +38,15 @@ class svcompiler(BaseRunner):
         if mode == 'elaboration':
             # Only report problems, without printing the hierarchy.
             self.cmd.append('--quiet')
+            # Both Accellera libraries use severity in the default for
+            # verbosity, outside the enclosing-scope rule of IEEE 1800 §13.5.3.
+            if {'uvm', 'uvm-1.2'}.intersection(params['tags'].split()):
+                # Older pins accepted this extension without an option.
+                option = '--allow-formal-default-references'
+                help_text = subprocess.check_output(
+                    [self.executable, '--help'], text=True)
+                if option in help_text:
+                    self.cmd.append(option)
 
         if mode != 'preprocessing':
             # Many tests start with the same UVM package.

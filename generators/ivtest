@@ -385,6 +385,9 @@ ivtest_file_exclude = [
     'pr1909940b',
     # Uses '==?' operator between 'string' and logic vector types, not allowed by LRM, commercial tools fail on this
     'sv_param_string_compare',
+    # Expects an error for an always procedure without timing control. It loops
+    # forever, but the LRM (9.2.2.1) does not forbid it.
+    'no_if_statement',
 ]
 
 ivtest_extra_args = {
