@@ -1,0 +1,28 @@
+// Copyright (C) 2019-2021  The SymbiFlow Authors.
+//
+// Use of this source code is governed by a ISC-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/ISC
+//
+// SPDX-License-Identifier: ISC
+//
+// Based on https://github.com/aionhw/xezim/issues/1227
+// Based on https://github.com/aionhw/xezim-core/issues/233
+
+
+/*
+:name: duplicate_package
+:description: two packages of one name in a compilation unit
+:should_fail_because: a name in the package name space shall not be declared twice
+:tags: 3.13
+*/
+package p;
+  localparam int K = 1;
+endpackage
+
+package p;
+  localparam int K = 2;
+endpackage
+
+module top;
+endmodule
