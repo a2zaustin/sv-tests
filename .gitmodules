@@ -112,3 +112,6 @@
 [submodule "third_party/tools/svcompiler"]
 	path = third_party/tools/svcompiler
 	url = ../sv-compiler.git
+[submodule "third_party/tools/xezim"]
+	path = third_party/tools/xezim
+	url = https://github.com/aionhw/xezim.git

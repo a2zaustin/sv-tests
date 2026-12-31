@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# Copyright (C) 2020 The SymbiFlow Authors.
+#
+# Use of this source code is governed by a ISC-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/ISC
+#
+# SPDX-License-Identifier: ISC
+"""List the tests whose code one runner accepts and another refuses.
+
+Works on the logs that the runners have left in OUT_DIR/logs. It compares only
+whether the tools accept the code, not the results of a simulation, so that
+tools without a simulator can take part.
+"""
+
+import argparse
+import os
+import re
+import sys
+
+
+def read_log(path):
+    """Return the metadata at the start of a log, or None without a result"""
+    meta = {}
+    with open(path, errors='replace') as f:
+        for line in f:
+            if not line.strip():
+                break
+            name, _, value = line.partition(':')
+            meta[name] = value.strip()
+    return meta if 'rc' in meta else None
+
+
+def verdict(meta):
+    if meta is None:
+        return '-'
+    rc = int(meta['rc'])
+    if rc < 0 or rc >= 126:
+        return 'crash'
+    if rc == 71:
+        return 'timeout'
+    return 'accepts' if meta['tool_success'] == '1' else 'refuses'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('runners', nargs='+', metavar='runner')
+    parser.add_argument('--logs', help='default: $OUT_DIR/logs or ./out/logs')
+    parser.add_argument(
+        '--wrong',
+        metavar='RUNNER',
+        help='only the tests where this runner differs from the metadata')
+    args = parser.parse_args()
+    logs = args.logs or os.path.join(os.environ.get('OUT_DIR', 'out'), 'logs')
+
+    if len(args.runners) < 2:
+        parser.error('at least two runners are needed')
+    if args.wrong and args.wrong not in args.runners:
+        parser.error(f'{args.wrong} is not one of the runners')
+
+    tests = {}
+    for runner in args.runners:
+        top = os.path.join(logs, runner)
+        if not os.path.isdir(top):
+            parser.error(f'no logs in {top}')
+        for folder, _, names in os.walk(top):
+            for name in names:
+                if name.endswith('.log'):
+                    path = os.path.join(folder, name)
+                    test = os.path.relpath(path, top)[:-len('.log')]
+                    tests.setdefault(test, {})[runner] = read_log(path)
+
+    print('\t'.join(['# test', 'expected'] + args.runners))
+    count = 0
+    for test, results in sorted(tests.items()):
+        known = [meta for meta in results.values() if meta]
+        if not known:
+            continue
+        illegal = known[0]['should_fail'] == '1'
+        expected = 'refuses' if illegal else 'accepts'
+        found = {r: verdict(results.get(r)) for r in args.runners}
+        if args.wrong:
+            listed = found[args.wrong] not in ('-', expected)
+        else:
+            listed = len(set(found.values()) - {'-'}) > 1
+        if listed:
+            count += 1
+            print('\t'.join([test, expected] + list(found.values())))
+    print(f'{count} of {len(tests)} tests', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()

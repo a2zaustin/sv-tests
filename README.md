@@ -113,3 +113,4 @@ Finally the file containing the test case and metadata should be placed in `test
 * [yosys-slang](https://github.com/povik/yosys-slang)
 * [uhdm2rtlil](https://github.com/chipsalliance/uhdm2rtlil)
 * [svcompiler](https://github.com/a2zaustin/sv-compiler)
+* [xezim](https://github.com/aionhw/xezim)

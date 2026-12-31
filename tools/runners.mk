@@ -187,7 +187,15 @@ svcompiler: $(INSTALL_DIR)/bin/svcompiler
 $(INSTALL_DIR)/bin/svcompiler:
 	cargo install --locked --path $(RDIR)/svcompiler --root $(INSTALL_DIR) --bin svcompiler
 
+# xezim
+xezim: $(INSTALL_DIR)/bin/xezim
+
+# Needs Rust 1.100 and Clang. Its cargo configuration, which counts only in its
+# own directory, asks for the tools of LLVM; those of the system do as well.
+$(INSTALL_DIR)/bin/xezim:
+	cd $(RDIR)/xezim && AR=ar RANLIB=ranlib cargo install --path . --root $(INSTALL_DIR) --bin xezim
+
 # setup the dependencies
-RUNNERS_TARGETS := odin yosys icarus verilator slang zachjs-sv2v tree-sitter-systemverilog tree-sitter-verilog sv-parser moore verible surelog yosys-synlig circt-verilog uhdm2rtlil svcompiler
+RUNNERS_TARGETS := odin yosys icarus verilator slang zachjs-sv2v tree-sitter-systemverilog tree-sitter-verilog sv-parser moore verible surelog yosys-synlig circt-verilog uhdm2rtlil svcompiler xezim
 .PHONY: $(RUNNERS_TARGETS)
 runners: $(RUNNERS_TARGETS)
