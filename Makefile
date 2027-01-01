@@ -36,7 +36,7 @@ endif
 
 include tools/runners.mk
 
-.PHONY: clean init info tests generate-tests report
+.PHONY: clean init info tests generate-tests report perf
 
 clean:
 	rm -rf $(OUT_DIR)
@@ -166,6 +166,11 @@ report: init tests versions urls
 	cp $(CONF_DIR)/report/*.js $(OUT_DIR)/report/
 	cp $(CONF_DIR)/report/*.png $(OUT_DIR)/report/
 	cp $(CONF_DIR)/report/*.svg $(OUT_DIR)/report/
+
+# Not with -j or beside other work: it measures time.
+perf:
+	./tools/perf-bench --out $(OUT_DIR)/perf/perf.json $(PERF_FLAGS)
+	./tools/perf-dashboard --input $(OUT_DIR)/perf/perf.json --out $(OUT_DIR)/perf/index.html
 
 list-generators:
 	@echo $(GENERATORS)

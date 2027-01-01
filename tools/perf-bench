@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# Copyright (C) 2020 The SymbiFlow Authors.
+#
+# Use of this source code is governed by a ISC-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/ISC
+#
+# SPDX-License-Identifier: ISC
+"""Measure how long the tools take to parse and to elaborate the tests.
+
+Unlike tools/runner, which runs a test once in the highest mode that the tool
+supports, this runs each test in each phase on its own, without simulation,
+several times and one process at a time. Only legal code is measured, as a tool
+that stops at an error has not done the work.
+
+tools/perf-dashboard makes graphs of the result.
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from importlib import import_module
+
+TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PHASES = ('parsing', 'elaboration')
+
+# modes:    phase -> mode of the runner whose command does that phase and no
+#           more. A phase is left out if the tool has no such command: Icarus
+#           and Verilator elaborate in the "parsing" mode of their runners too.
+# includes: whether the tool reads included files. The others parse each file
+#           as it is, which is less work if there are includes.
+TOOLS = {
+    'svcompiler':
+    dict(
+        runner='svcompiler',
+        label='svcompiler',
+        modes={
+            'parsing': 'parsing',
+            'elaboration': 'elaboration'
+        },
+        note='no package cache'),
+    'svcompiler-cache':
+    dict(
+        runner='svcompiler',
+        label='svcompiler (warm cache)',
+        modes={
+            'parsing': 'parsing',
+            'elaboration': 'elaboration'
+        },
+        note='--cache filled by an earlier run of the same test'),
+    'slang':
+    dict(
+        runner='Slang',
+        label='slang',
+        modes={
+            'parsing': 'parsing',
+            'elaboration': 'elaboration'
+        }),
+    'surelog':
+    dict(
+        runner='Surelog',
+        label='Surelog',
+        modes={
+            'parsing': 'parsing',
+            'elaboration': 'elaboration'
+        },
+        note='no elaboration of UVM tests, where the runner turns it off'),
+    'verilator':
+    dict(
+        runner='Verilator',
+        label='Verilator',
+        modes={'elaboration': 'elaboration'},
+        note='--lint-only; cannot only parse'),
+    'icarus':
+    dict(
+        runner='Icarus',
+        label='Icarus Verilog',
+        modes={'elaboration': 'parsing'},
+        note='-t null; cannot only parse'),
+    'sv-parser':
+    dict(runner='sv_parser', label='sv-parser', modes={'parsing': 'parsing'}),
+    'verible':
+    dict(
+        runner='Verible',
+        label='Verible',
+        modes={'parsing': 'parsing'},
+        includes=False,
+        note='no preprocessing'),
+    'tree-sitter':
+    dict(
+        runner='tree_sitter_systemverilog',
+        label='tree-sitter-systemverilog',
+        modes={'parsing': 'parsing'},
+        includes=False,
+        note='no preprocessing'),
+}
+
+# Exit codes of a shell whose command was killed by SIGILL, SIGTRAP, SIGABRT,
+# SIGBUS, SIGFPE, SIGKILL or SIGSEGV. Others above 128 need not be crashes:
+# Icarus returns the number of errors.
+CRASHES = {128 + n for n in (4, 5, 6, 7, 8, 9, 11)}
+
+FAMILIES = (
+    'ariane', 'black-parrot', 'fx68k', 'ibex', 'rggen', 'rsd', 'scr1', 'tnoc',
+    'veer-eh1', 'veer-el2', 'basejump')
+
+
+def read_test(path, tests_dir, third_party_dir, libs):
+    """Return the metadata of a test with the defaults of tools/runner"""
+    params = {}
+    with open(path, errors='replace') as f:
+        for line in f:
+            m = re.match(r':([a-zA-Z_-]+):\s*(.+)', line)
+            if m:
+                params[m.group(1).lower()] = m.group(2)
+
+    params.setdefault('name', os.path.relpath(path, tests_dir))
+    params.setdefault('tags', '')
+    params.setdefault('files', path)
+    params.setdefault('incdirs', os.path.dirname(path))
+    params.setdefault('top_module', '')
+    params.setdefault('timeout', '30')
+    params.setdefault('type', 'parsing elaboration')
+    params.setdefault('should_fail_because', '')
+    params.setdefault('should_fail', '0')
+    params.setdefault('defines', '')
+    params.setdefault('compatible-runners', 'all')
+    params.setdefault('unsynthesizable', '0')
+    params.setdefault('results_group', '')
+    params.setdefault('simvariants', '')
+
+    params['files'] = params['files'].split()
+    params['incdirs'] = [
+        os.path.abspath(os.path.join(tests_dir, d))
+        for d in params['incdirs'].split()
+    ]
+    params['defines'] = params['defines'].split()
+    params['simvariants'] = params['simvariants'].split()
+
+    for key, lib in libs.items():
+        if key in params['tags'].split():
+            for kind in ('files', 'incdirs'):
+                params[kind] = [
+                    os.path.abspath(os.path.join(third_party_dir, p))
+                    for p in lib[kind]
+                ] + params[kind]
+    return params
+
+
+def phases_of(params):
+    """Phases that legal code of this test has to pass"""
+    if params['should_fail'] == '1' or params['should_fail_because']:
+        return ()
+    types = set(params['type'].split())
+    if types & {'elaboration', 'simulation', 'simulation_without_run'}:
+        return PHASES
+    return ('parsing', ) if 'parsing' in types else ()
+
+
+def corpus_of(params):
+    tags = params['tags'].split()
+    if params['results_group'] == 'cores':
+        return 'cores'
+    if {'uvm', 'uvm-1.2'}.intersection(tags):
+        return 'uvm'
+    return 'imported' if params['results_group'] == 'imported' else 'language'
+
+
+def family_of(params):
+    tags = params['tags'].split()
+    return next((f for f in FAMILIES if f in tags), '')
+
+
+def size_of(files):
+    size = lines = 0
+    for name in files:
+        try:
+            with open(name, 'rb') as f:
+                data = f.read()
+        except OSError:
+            continue
+        size += len(data)
+        lines += data.count(b'\n')
+    return size, lines
+
+
+def files_read(slang, params, tmp_root):
+    """All files of a test with the included ones, or None if unknown"""
+    with tempfile.TemporaryDirectory(dir=tmp_root) as tmp:
+        deps = os.path.join(tmp, 'deps')
+        cmd = [slang, '--parse-only', '--single-unit', '--Mall', deps]
+        for d in params['incdirs']:
+            cmd += ['-I', d]
+        for d in params['defines']:
+            cmd += ['-D', d]
+        sources = [
+            f for f in params['files']
+            if os.path.splitext(f)[1] in ('.v', '.sv', '.vh', '.svh')
+        ]
+        try:
+            subprocess.run(
+                cmd + sources,
+                cwd=tmp,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120)
+            with open(deps) as f:
+                names = f.read().split()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return {os.path.realpath(os.path.join(tmp, n)) for n in names} or None
+
+
+class Tool:
+    def __init__(self, key, cache_dir):
+        self.key = key
+        self.conf = TOOLS[key]
+        self.cache_dir = cache_dir
+        name = self.conf['runner']
+        self.runner = getattr(import_module(name), name)()
+
+    def command(self, phase, params, tmp_dir):
+        """Command for this phase, or None if the runner would do less"""
+        params = dict(params, mode=self.conf['modes'][phase])
+        params['files'] = [
+            f for f in params['files']
+            if os.path.splitext(f)[1] in self.runner.allowed_extensions
+        ]
+        self.runner.prepare_run_cb(tmp_dir, params)
+        cmd = list(self.runner.cmd)
+
+        if self.conf['runner'] == 'svcompiler' and '--cache' in cmd:
+            at = cmd.index('--cache')
+            cmd[at:at + 2] = (
+                ['--cache', self.cache_dir]
+                if self.key == 'svcompiler-cache' else [])
+        if phase == 'elaboration':
+            if '--parse-only' in cmd:
+                return None
+            if self.key == 'surelog' and '-elabuhdm' not in cmd:
+                return None
+        return cmd
+
+    def compatible(self, params):
+        names = params['compatible-runners'].split()
+        return 'all' in names or self.runner.name in names
+
+
+def build_launcher(tmp_root):
+    """Compile tools/perf-run.c, which starts the tools and measures them"""
+    launcher = os.path.join(tmp_root, 'perf-run')
+    subprocess.run(
+        [
+            os.environ.get('CC', 'cc'), '-O2', '-o', launcher,
+            os.path.join(TOP, 'tools', 'perf-run.c')
+        ],
+        check=True)
+    return launcher
+
+
+def failure(sample, output):
+    """Why a run did not succeed"""
+    if sample['timeout']:
+        return 'timeout'
+    if re.search(r'bad_alloc|out of memory|memory allocation of', output,
+                 re.IGNORECASE):
+        return 'memory'
+    crash = sample['rc'] < 0 or sample['rc'] in CRASHES
+    return 'crash' if crash else 'error'
+
+
+def run_once(launcher, cmd, tmp_dir, timeout, memory):
+    """Run a command and return its status, times and peak memory"""
+    output = os.path.join(tmp_dir, 'perf-output')
+    fields = subprocess.run(
+        [launcher, str(timeout), str(memory), output] + cmd,
+        cwd=tmp_dir,
+        stdout=subprocess.PIPE,
+        check=True).stdout.split()
+    return dict(
+        rc=int(fields[0]),
+        timeout=fields[1] == b'1',
+        wall=float(fields[2]),
+        cpu=float(fields[3]),
+        rss=int(fields[4]) / 1024)
+
+
+def measure(tool, phase, params, args, tmp_root):
+    """Measure one test, or return None if the tool does not do this phase"""
+    samples = []
+    spent = 0
+    warm = False
+    while True:
+        tmp_dir = tempfile.mkdtemp(dir=tmp_root)
+        try:
+            cmd = tool.command(phase, params, tmp_dir)
+            if cmd is None:
+                return None
+            sample = run_once(
+                args.launcher, cmd, tmp_dir, args.timeout, args.memory << 30)
+            ok = (
+                not sample['timeout'] and sample['rc'] >= 0
+                and sample['rc'] not in CRASHES
+                and tool.runner.is_success_returncode(sample['rc'], params))
+            if not ok:
+                with open(os.path.join(tmp_dir, 'perf-output'), 'rb') as f:
+                    f.seek(max(0, os.path.getsize(f.name) - 2000))
+                    tail = f.read().decode('utf-8', 'replace')
+                return dict(
+                    ok=False,
+                    reason=failure(sample, tail),
+                    rc=sample['rc'],
+                    output=tail)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        spent += sample['wall']
+        # The first run brings the files into memory and fills the cache. It
+        # only counts if it takes so long that this does not matter.
+        if (not warm and tool.key != 'svcompiler-cache'
+                and sample['wall'] > args.budget):
+            samples.append(sample)
+            break
+        if warm:
+            samples.append(sample)
+        warm = True
+        if len(samples) >= args.repeat or samples and spent > args.budget:
+            break
+
+    return dict(
+        ok=True,
+        wall=[round(s['wall'], 6) for s in samples],
+        cpu=[round(s['cpu'], 6) for s in samples],
+        rss=round(max(s['rss'] for s in samples), 2))
+
+
+def output_of(cmd):
+    try:
+        return subprocess.run(
+            cmd, cwd=TOP, capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return ''
+
+
+def machine():
+    cpu = platform.processor()
+    try:
+        with open('/proc/cpuinfo') as f:
+            cpu = re.search(r'model name\s*:\s*(.*)', f.read()).group(1)
+    except (OSError, AttributeError):
+        pass
+    return dict(
+        cpu=cpu,
+        threads=os.cpu_count(),
+        system=f'{platform.system()} {platform.release()}')
+
+
+def sampled(name, percent):
+    digest = hashlib.sha256(name.encode()).digest()
+    return int.from_bytes(digest[:4], 'big') % 10000 < percent * 100
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        '--tools',
+        nargs='+',
+        choices=TOOLS,
+        metavar='TOOL',
+        help='default: all that are installed, of ' + ', '.join(TOOLS))
+    parser.add_argument(
+        '--phases', nargs='+', choices=PHASES, default=list(PHASES))
+    parser.add_argument('--filter', help='regular expression for test paths')
+    parser.add_argument(
+        '--sample',
+        type=float,
+        default=100,
+        metavar='PERCENT',
+        help='share of the tests that are not cores (always the same ones)')
+    parser.add_argument('--repeat', type=int, default=5)
+    parser.add_argument(
+        '--budget',
+        type=float,
+        default=5,
+        help='no more repetitions of a test after so many seconds')
+    parser.add_argument('--timeout', type=float, default=300)
+    parser.add_argument(
+        '--memory', type=int, default=8, help='limit in GiB for a tool')
+    parser.add_argument('-o', '--out', default='out/perf/perf.json')
+    args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error('--repeat must be at least 1')
+
+    for name, default in (('OUT_DIR', 'out'), ('CONF_DIR',
+                                               'conf'), ('TESTS_DIR', 'tests'),
+                          ('RUNNERS_DIR', 'tools/runners'), ('THIRD_PARTY_DIR',
+                                                             'third_party')):
+        os.environ[name] = os.path.abspath(
+            os.environ.get(name) or os.path.join(TOP, default))
+    out_dir = os.environ['OUT_DIR']
+    os.environ.setdefault(
+        'TREE_SITTER_SVERILOG_PARSER_DIR',
+        os.path.join(out_dir, 'tmp', 'tree-sitter-systemverilog', 'parser'))
+    os.environ['PATH'] = os.pathsep.join(
+        [os.path.join(out_dir, 'runners', 'bin'), os.environ['PATH']])
+    sys.path.insert(1, os.environ['RUNNERS_DIR'])
+
+    tmp_root = os.path.join(out_dir, 'tmp')
+    os.makedirs(tmp_root, exist_ok=True)
+    args.launcher = build_launcher(tmp_root)
+    cache_dir = tempfile.mkdtemp(prefix='perf-cache-', dir=tmp_root)
+
+    tools = []
+    for key in args.tools or TOOLS:
+        tool = Tool(key, cache_dir)
+        if tool.runner.can_run():
+            tools.append(tool)
+        elif args.tools:
+            parser.error(f'{key} is not installed')
+        else:
+            print(f'{key} is not installed', file=sys.stderr)
+    if not tools:
+        parser.error('no tools')
+
+    with open(os.path.join(os.environ['CONF_DIR'], 'runners',
+                           'libs.json')) as f:
+        libs = json.load(f)
+
+    tests_dir = os.environ['TESTS_DIR']
+    selected = {}
+    for folder, _, names in os.walk(tests_dir):
+        for name in names:
+            if not name.endswith('.sv'):
+                continue
+            path = os.path.join(folder, name)
+            test = os.path.relpath(path, tests_dir)
+            if args.filter and not re.search(args.filter, test):
+                continue
+            params = read_test(
+                path, tests_dir, os.environ['THIRD_PARTY_DIR'], libs)
+            if not phases_of(params):
+                continue
+            if corpus_of(params) != 'cores' and not sampled(test, args.sample):
+                continue
+            selected[test] = params
+    if not selected:
+        parser.error('no tests')
+
+    slang = shutil.which('slang-driver')
+    if slang is None:
+        print('no slang: included files do not count', file=sys.stderr)
+
+    result = dict(
+        date=datetime.datetime.now().strftime('%Y-%m-%d %H:%M'),
+        revision=output_of(['git', 'rev-parse', '--short', 'HEAD']),
+        machine=machine(),
+        repeat=args.repeat,
+        memory=args.memory,
+        sample=args.sample,
+        tools={},
+        startup={},
+        tests={},
+        runs=[])
+
+    with tempfile.NamedTemporaryFile('w', suffix='.sv', dir=tmp_root) as f:
+        f.write('module top;\nendmodule\n')
+        f.flush()
+        empty = read_test(
+            f.name, tests_dir, os.environ['THIRD_PARTY_DIR'], libs)
+        for tool in tools:
+            commit = output_of(
+                [
+                    'git', 'rev-parse', '--short',
+                    f'HEAD:{tool.runner.submodule}'
+                ])
+            lines = tool.runner.get_version().strip().splitlines()
+            result['tools'][tool.key] = dict(
+                label=tool.conf['label'],
+                note=tool.conf.get('note', ''),
+                includes=tool.conf.get('includes', True),
+                phases=list(tool.conf['modes']),
+                version=lines[0] if lines else '',
+                commit=commit)
+            result['startup'][tool.key] = {}
+            for phase in args.phases:
+                if phase in tool.conf['modes']:
+                    # Once without counting: the first run of tree-sitter
+                    # compiles the grammar.
+                    measure(tool, phase, empty, args, tmp_root)
+                    result['startup'][tool.key][phase] = measure(
+                        tool, phase, empty, args, tmp_root)
+
+    start = last = time.monotonic()
+    for count, (test, params) in enumerate(sorted(selected.items()), 1):
+        listed = size_of(params['files'])
+        read = files_read(slang, params, tmp_root) if slang else None
+        total = size_of(read) if read else listed
+        result['tests'][test] = dict(
+            name=params['name'],
+            corpus=corpus_of(params),
+            family=family_of(params),
+            listed_bytes=listed[0],
+            listed_lines=listed[1],
+            bytes=max(total[0], listed[0]),
+            lines=max(total[1], listed[1]))
+        for phase in args.phases:
+            if phase not in phases_of(params):
+                continue
+            for tool in tools:
+                if phase not in tool.conf['modes']:
+                    continue
+                run = measure(tool, phase, params, args, tmp_root)
+                # A tool cannot be blamed for what its authors rule out.
+                if run is None or not run['ok'] and not tool.compatible(
+                        params):
+                    continue
+                result['runs'].append(
+                    dict(test=test, tool=tool.key, phase=phase, **run))
+        now = time.monotonic()
+        if now - last > 30 or count == len(selected):
+            last = now
+            print(
+                f'{count}/{len(selected)} tests, {now - start:.0f} s',
+                file=sys.stderr,
+                flush=True)
+
+    shutil.rmtree(cache_dir, ignore_errors=True)
+    out = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, 'w') as f:
+        json.dump(result, f, separators=(',', ':'))
+    print(f'wrote {out}', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()
