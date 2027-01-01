@@ -35,9 +35,13 @@ from importlib import import_module
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PHASES = ('parsing', 'elaboration')
 
+BOTH = {'parsing': 'parsing', 'elaboration': 'elaboration'}
+
 # modes:    phase -> mode of the runner whose command does that phase and no
-#           more. A phase is left out if the tool has no such command: Icarus
-#           and Verilator elaborate in the "parsing" mode of their runners too.
+#           more. A phase is left out if the tool has no such command.
+# needs:    option without which the command of a runner does not elaborate.
+# skipped:  output that shows that the tool left out much of the code although
+#           it succeeded.
 # includes: whether the tool reads included files. The others parse each file
 #           as it is, which is less work if there are includes.
 TOOLS = {
@@ -45,51 +49,24 @@ TOOLS = {
     dict(
         runner='svcompiler',
         label='svcompiler',
-        modes={
-            'parsing': 'parsing',
-            'elaboration': 'elaboration'
-        },
+        modes=BOTH,
         note='no package cache'),
-    'svcompiler-cache':
-    dict(
-        runner='svcompiler',
-        label='svcompiler (warm cache)',
-        modes={
-            'parsing': 'parsing',
-            'elaboration': 'elaboration'
-        },
-        note='--cache filled by an earlier run of the same test'),
     'slang':
+    dict(runner='Slang', label='slang', modes=BOTH),
+    'slang-parse':
     dict(
-        runner='Slang',
-        label='slang',
-        modes={
-            'parsing': 'parsing',
-            'elaboration': 'elaboration'
-        }),
+        runner='Slang_parse',
+        label='slang_parse',
+        modes={'parsing': 'parsing'},
+        note='the same command as slang for parsing, so any difference is noise'
+    ),
     'surelog':
     dict(
         runner='Surelog',
         label='Surelog',
-        modes={
-            'parsing': 'parsing',
-            'elaboration': 'elaboration'
-        },
+        modes=BOTH,
+        needs='-elabuhdm',
         note='no elaboration of UVM tests, where the runner turns it off'),
-    'verilator':
-    dict(
-        runner='Verilator',
-        label='Verilator',
-        modes={'elaboration': 'elaboration'},
-        note='--lint-only; cannot only parse'),
-    'icarus':
-    dict(
-        runner='Icarus',
-        label='Icarus Verilog',
-        modes={'elaboration': 'parsing'},
-        note='-t null; cannot only parse'),
-    'sv-parser':
-    dict(runner='sv_parser', label='sv-parser', modes={'parsing': 'parsing'}),
     'verible':
     dict(
         runner='Verible',
@@ -97,13 +74,37 @@ TOOLS = {
         modes={'parsing': 'parsing'},
         includes=False,
         note='no preprocessing'),
-    'tree-sitter':
+    'verible-extractor':
     dict(
-        runner='tree_sitter_systemverilog',
-        label='tree-sitter-systemverilog',
+        runner='VeribleExtractor',
+        label='VeribleExtractor',
         modes={'parsing': 'parsing'},
-        includes=False,
-        note='no preprocessing'),
+        note='also resolves names and writes facts about them for Kythe'),
+    'lazyverilog':
+    dict(
+        runner='lazyverilog',
+        label='LazyVerilog (no hierarchy)',
+        modes={'elaboration': 'elaboration'},
+        note='checks each module, with slang inside, but does not elaborate '
+        'the hierarchy; cannot only parse'),
+    'xezim':
+    dict(runner='Xezim', label='Xezim', modes=BOTH),
+    'astli':
+    dict(
+        runner='astli',
+        label='astli',
+        modes=BOTH,
+        needs='--top',
+        note='parses each file without the macros of earlier ones; no '
+        'elaboration of tests without a known top module'),
+    'verilox':
+    dict(
+        runner='verilox',
+        label='verilox (skips assertions)',
+        modes=BOTH,
+        skipped=r'skipped (class|program|checker) declaration',
+        note='parses each file without the macros of earlier ones; tests '
+        'where it also skips classes, programs or checkers do not count'),
 }
 
 # Exit codes of a shell whose command was killed by SIGILL, SIGTRAP, SIGABRT,
@@ -223,10 +224,9 @@ def files_read(slang, params, tmp_root):
 
 
 class Tool:
-    def __init__(self, key, cache_dir):
+    def __init__(self, key):
         self.key = key
         self.conf = TOOLS[key]
-        self.cache_dir = cache_dir
         name = self.conf['runner']
         self.runner = getattr(import_module(name), name)()
 
@@ -240,15 +240,13 @@ class Tool:
         self.runner.prepare_run_cb(tmp_dir, params)
         cmd = list(self.runner.cmd)
 
-        if self.conf['runner'] == 'svcompiler' and '--cache' in cmd:
+        # Every run does all the work.
+        if self.key == 'svcompiler' and '--cache' in cmd:
             at = cmd.index('--cache')
-            cmd[at:at + 2] = (
-                ['--cache', self.cache_dir]
-                if self.key == 'svcompiler-cache' else [])
+            del cmd[at:at + 2]
         if phase == 'elaboration':
-            if '--parse-only' in cmd:
-                return None
-            if self.key == 'surelog' and '-elabuhdm' not in cmd:
+            if '--parse-only' in cmd or self.conf.get('needs',
+                                                      cmd[0]) not in cmd:
                 return None
         return cmd
 
@@ -322,14 +320,23 @@ def measure(tool, phase, params, args, tmp_root):
                     reason=failure(sample, tail),
                     rc=sample['rc'],
                     output=tail)
+            if not warm and 'skipped' in tool.conf:
+                with open(os.path.join(tmp_dir, 'perf-output'),
+                          errors='replace') as f:
+                    found = re.search(tool.conf['skipped'], f.read())
+                if found:
+                    return dict(
+                        ok=False,
+                        reason='skipped',
+                        rc=sample['rc'],
+                        output=found.group())
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
         spent += sample['wall']
-        # The first run brings the files into memory and fills the cache. It
-        # only counts if it takes so long that this does not matter.
-        if (not warm and tool.key != 'svcompiler-cache'
-                and sample['wall'] > args.budget):
+        # The first run brings the files into memory. It only counts if it
+        # takes so long that this does not matter.
+        if not warm and sample['wall'] > args.budget:
             samples.append(sample)
             break
         if warm:
@@ -409,9 +416,6 @@ def main():
         os.environ[name] = os.path.abspath(
             os.environ.get(name) or os.path.join(TOP, default))
     out_dir = os.environ['OUT_DIR']
-    os.environ.setdefault(
-        'TREE_SITTER_SVERILOG_PARSER_DIR',
-        os.path.join(out_dir, 'tmp', 'tree-sitter-systemverilog', 'parser'))
     os.environ['PATH'] = os.pathsep.join(
         [os.path.join(out_dir, 'runners', 'bin'), os.environ['PATH']])
     sys.path.insert(1, os.environ['RUNNERS_DIR'])
@@ -419,11 +423,10 @@ def main():
     tmp_root = os.path.join(out_dir, 'tmp')
     os.makedirs(tmp_root, exist_ok=True)
     args.launcher = build_launcher(tmp_root)
-    cache_dir = tempfile.mkdtemp(prefix='perf-cache-', dir=tmp_root)
 
     tools = []
     for key in args.tools or TOOLS:
-        tool = Tool(key, cache_dir)
+        tool = Tool(key)
         if tool.runner.can_run():
             tools.append(tool)
         elif args.tools:
@@ -495,9 +498,6 @@ def main():
             result['startup'][tool.key] = {}
             for phase in args.phases:
                 if phase in tool.conf['modes']:
-                    # Once without counting: the first run of tree-sitter
-                    # compiles the grammar.
-                    measure(tool, phase, empty, args, tmp_root)
                     result['startup'][tool.key][phase] = measure(
                         tool, phase, empty, args, tmp_root)
 
@@ -535,7 +535,6 @@ def main():
                 file=sys.stderr,
                 flush=True)
 
-    shutil.rmtree(cache_dir, ignore_errors=True)
     out = os.path.abspath(args.out)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, 'w') as f:

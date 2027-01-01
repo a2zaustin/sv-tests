@@ -195,7 +195,27 @@ xezim: $(INSTALL_DIR)/bin/xezim
 $(INSTALL_DIR)/bin/xezim:
 	cd $(RDIR)/xezim && AR=ar RANLIB=ranlib cargo install --path . --root $(INSTALL_DIR) --bin xezim
 
+# astli
+astli: $(INSTALL_DIR)/bin/astli
+
+$(INSTALL_DIR)/bin/astli:
+	cargo install --locked --path $(RDIR)/astli/crates/astli-cli --root $(INSTALL_DIR) --bin astli
+
+# verilox
+verilox: $(INSTALL_DIR)/bin/verilox
+
+$(INSTALL_DIR)/bin/verilox:
+	cargo install --locked --path $(RDIR)/verilox/crates/verilox-cli --root $(INSTALL_DIR) --bin verilox
+
+# lazyverilog
+lazyverilog: $(INSTALL_DIR)/bin/lazyverilog-lint
+
+$(INSTALL_DIR)/bin/lazyverilog-lint:
+	cmake -S $(RDIR)/lazyverilog -B $(RDIR)/lazyverilog/build -DCMAKE_BUILD_TYPE=Release
+	$(MAKE) -C $(RDIR)/lazyverilog/build lazyverilog-lint
+	install -D $(RDIR)/lazyverilog/build/lazyverilog-lint $@
+
 # setup the dependencies
-RUNNERS_TARGETS := odin yosys icarus verilator slang zachjs-sv2v tree-sitter-systemverilog tree-sitter-verilog sv-parser moore verible surelog yosys-synlig circt-verilog uhdm2rtlil svcompiler xezim
+RUNNERS_TARGETS := odin yosys icarus verilator slang zachjs-sv2v tree-sitter-systemverilog tree-sitter-verilog sv-parser moore verible surelog yosys-synlig circt-verilog uhdm2rtlil svcompiler xezim astli verilox lazyverilog
 .PHONY: $(RUNNERS_TARGETS)
 runners: $(RUNNERS_TARGETS)

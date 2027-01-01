@@ -49,7 +49,7 @@ make tests
 
 ## Comparing the speed of svcompiler
 
-The times in the report are not made for comparing tools: each test runs once, in the highest mode that the tool supports, which may include a simulation. To measure only parsing and elaboration, build svcompiler and the tools to compare it with, generate the tests, and run:
+The times in the report are not made for comparing tools: each test runs once, in the highest mode that the tool supports, which may include a simulation. To measure only parsing and elaboration, build svcompiler and the tools to compare it with (`make slang svcompiler surelog verible lazyverilog xezim astli verilox`), generate the tests, and run:
 
 ```bash
 make perf PERF_FLAGS="--sample 25"
@@ -126,3 +126,6 @@ Finally the file containing the test case and metadata should be placed in `test
 * [uhdm2rtlil](https://github.com/chipsalliance/uhdm2rtlil)
 * [svcompiler](https://github.com/a2zaustin/sv-compiler)
 * [xezim](https://github.com/aionhw/xezim)
+* [astli](https://github.com/fischeti/astli)
+* [verilox](https://github.com/ranaumarnadeem/verilox)
+* [LazyVerilog](https://github.com/lazyverilog/LazyVerilog)

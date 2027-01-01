@@ -8,16 +8,16 @@
 :root {
   color-scheme: light dark;
   --bg: #f6f7f9; --panel: #fff; --fg: #20242b; --muted: #636b78; --line: #dde1e7;
-  --c-svcompiler: #1226aa; --c-svcompiler-cache: #7f8ff0; --c-slang: #d9480f;
-  --c-surelog: #2b8a3e; --c-verilator: #9c36b5; --c-icarus: #0b7285;
-  --c-sv-parser: #b08900; --c-verible: #c2255c; --c-tree-sitter: #6b7280;
+  --c-svcompiler: #1226aa; --c-slang: #d9480f; --c-slang-parse: #f59f6b;
+  --c-surelog: #2b8a3e; --c-verible: #c2255c; --c-verible-extractor: #ef8fb3;
+  --c-lazyverilog: #6b7280; --c-xezim: #9c36b5; --c-astli: #0b9eb3; --c-verilox: #b08900;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #15171b; --panel: #1e2127; --fg: #e6e8ec; --muted: #9aa3b0; --line: #343a44;
-    --c-svcompiler: #7c94ff; --c-svcompiler-cache: #b9c4ff; --c-slang: #ff8a4c;
-    --c-surelog: #5fca75; --c-verilator: #d48af0; --c-icarus: #45bfd3;
-    --c-sv-parser: #e5bd3a; --c-verible: #f2749f; --c-tree-sitter: #a3abb8;
+    --c-svcompiler: #7c94ff; --c-slang: #ff8a4c; --c-slang-parse: #ffc9a8;
+    --c-surelog: #5fca75; --c-verible: #f2749f; --c-verible-extractor: #f9bfd4;
+    --c-lazyverilog: #a3abb8; --c-xezim: #d48af0; --c-astli: #45cfe3; --c-verilox: #e5bd3a;
   }
 }
 * { box-sizing: border-box; }
@@ -216,7 +216,7 @@ function drawRatio(s) {
   const rows = TOOLS.filter(k => k !== OWN)
     .map(k => ({k, ...summary(pairs(k, s))})).filter(r => r.n).sort((a, b) => a.mean - b.mean);
   if (!rows.length) return empty;
-  const W = 1240, L = 190, R = 190, H = rows.length * 34 + 34;
+  const W = 1240, L = 220, R = 170, H = rows.length * 34 + 34;
   const x = logScale([1, ...rows.flatMap(r => [r.low, r.high, r.mean])], L, W - R);
   let out = '';
   for (const v of x.ticks) out += `<line class="grid" x1="${x(v)}" x2="${x(v)}" y1="4" y2="${H - 26}"/><text class="tick" x="${x(v)}" y="${H - 8}" text-anchor="middle">${+v.toPrecision(2)}×</text>`;
@@ -294,7 +294,7 @@ function drawDesigns(s) {
 
 function drawSplit(s) {
   const metric = s.metric === 'cpu' ? 'cpu' : 'wall';
-  const keys = TOOLS.filter(k => DATA.tools[k].phases.length === 2 && (k === OWN || k === 'svcompiler-cache' || k === s.rival));
+  const keys = TOOLS.filter(k => DATA.tools[k].phases.length === 2 && (k === OWN || k === s.rival));
   const both = (t, k) => value(RUNS.parsing[k].get(t), metric) !== null && value(RUNS.elaboration[k].get(t), metric) !== null;
   const shared = DATA.tests.map((_, t) => t).filter(t => inScope(t, s) && keys.every(k => both(t, k)));
   const other = keys.includes(s.rival) ? '' : ` ${label(s.rival)} has only one of the two phases and is not shown.`;
@@ -305,7 +305,7 @@ function drawSplit(s) {
     const parse = sum('parsing');
     return {k, parse, rest: Math.max(0, sum('elaboration') - parse)};
   });
-  const W = 1240, L = 190, R = 330, H = rows.length * 38 + 4;
+  const W = 1240, L = 220, R = 300, H = rows.length * 38 + 4;
   const unit = (W - L - R) / Math.max(...rows.map(r => r.parse + r.rest));
   let out = '';
   rows.forEach((r, i) => {
@@ -346,7 +346,7 @@ function drawTools(s) {
   const rows = TOOLS.filter(k => DATA.tools[k].phases.includes(s.phase)).map(k => {
     const runs = [...RUNS[s.phase][k].values()].filter(r => inScope(r.t, s));
     const bad = reason => runs.filter(r => r.bad === reason).length;
-    return {k, n: runs.length, ok: runs.filter(r => !r.bad).length, error: bad('error'), memory: bad('memory'), crash: bad('crash'), timeout: bad('timeout')};
+    return {k, n: runs.length, ok: runs.filter(r => !r.bad).length, error: bad('error'), skipped: bad('skipped'), memory: bad('memory'), crash: bad('crash'), timeout: bad('timeout')};
   });
   return table([
     {head: 'Tool', cell: r => `${esc(label(r.k))}${DATA.tools[r.k].note ? `<div class="muted">${esc(DATA.tools[r.k].note)}</div>` : ''}`},
@@ -355,6 +355,7 @@ function drawTools(s) {
     {head: 'Tests', num: true, cell: r => count(r.n)},
     {head: 'Accepted', num: true, cell: r => r.n ? `${count(r.ok)} (${(r.ok / r.n * 100).toFixed(1)}%)` : '–'},
     {head: 'Refused', num: true, cell: r => count(r.error)},
+    {head: 'Skipped code', num: true, cell: r => count(r.skipped)},
     {head: `Over ${DATA.memory} GiB`, num: true, cell: r => count(r.memory)},
     {head: 'Crashed', num: true, cell: r => count(r.crash)},
     {head: 'Timed out', num: true, cell: r => count(r.timeout)}
