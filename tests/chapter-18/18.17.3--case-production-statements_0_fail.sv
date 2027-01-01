@@ -25,7 +25,7 @@ function int F();
           2 : second;
           default : third;
       endcase;
-      zero2 : { x = 0; };
+      zero : { x = 0; };
       first : { x = 10; };
       second : { x = 2; };
       third : { x = 3; };

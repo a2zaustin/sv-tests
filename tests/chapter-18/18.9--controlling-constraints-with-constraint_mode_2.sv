@@ -22,6 +22,7 @@ import uvm_pkg::*;
 
 class a;
     rand int x;
+    constraint c { x > 0; }
     function int constraint_mode();
         return 1;
     endfunction
@@ -39,7 +40,7 @@ class env extends uvm_env;
   task run_phase(uvm_phase phase);
     phase.raise_objection(this);
     begin
-      ret = obj.constraint_mode();
+      ret = obj.c.constraint_mode();
 
       if(ret == 1) begin
         `uvm_info("RESULT", $sformatf("ret = %0d SUCCESS", ret), UVM_LOW);

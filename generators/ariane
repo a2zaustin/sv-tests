@@ -12,7 +12,9 @@
 import sys
 import os
 import re
-from make_var import *
+import shutil
+import subprocess
+from pathlib import Path
 
 templ = """/*
 :name: {name}
@@ -41,57 +43,93 @@ except IndexError:
     sys.exit(1)
 
 ariane_path = os.path.abspath(os.path.join(third_party_dir, "cores", "ariane"))
-hpdcache_path = os.path.join(
-    ariane_path, "core", "cache_subsystem", "hpdcache")
+# Keep dependency patches out of the submodules and out of test discovery.
+build = Path(os.environ.get('BUILD_DIR', 'build')).resolve() / 'ariane'
+root = Path(ariane_path)
+hpdcache = root / 'core/cache_subsystem/hpdcache'
+hpdcache_path = build / 'hpdcache'
+shutil.copytree(hpdcache / 'rtl', hpdcache_path / 'rtl', dirs_exist_ok=True)
+patch = root / 'verif/patches/hpdcache-bufferable-attribute.patch'
+# The upstream dependencies recipe may already have applied this patch.
+if subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)],
+                  cwd=hpdcache, stderr=subprocess.DEVNULL).returncode:
+    subprocess.run(
+        ['patch', '--batch', '-p1', '-i',
+         str(patch)],
+        cwd=hpdcache_path,
+        check=True)
 
-# Core-only configs use core/Flist.cva6 with target_cfg substitution.
-# The testbench config parses verilate_command from the Makefile via make -pn.
+# The pinned vendor sources contain stale identifiers and a use before
+# declaration. Apply the same corrections for every runner.
+overrides = {}
+for relative in ('vendor/pulp-platform/obi/src/obi_atop_resolver.sv',
+                 'corev_apu/fpga/src/axi2apb/src/axi2apb_wrap.sv',
+                 'corev_apu/tb/rvfi_tracer.sv'):
+    dest = build / relative
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(root / relative, dest)
+    overrides[str(root / relative)] = str(dest)
+fixes = Path(__file__).resolve().parents[1] / 'conf/generators/ariane.patch'
+subprocess.run(
+    ['patch', '--batch', '-p1', '-i',
+     str(fixes)], cwd=build, check=True)
+
+# Match flows/recipes/verilator_testharness_comp.py for the APU testbench.
 
 lists = [
-    # 64-bit baseline — default config, std write-through cache, Sv39 MMU
+    # The AXI wrapper builds CVA6Cfg from the target; bare cva6 defaults to zero.
     {
         'name': 'cva6_cv64a6_imafdc_sv39',
         'description': 'CVA6 64-bit RV64GC, Sv39 MMU, write-through cache',
-        'target_cfg': 'cv64a6_imafdc_sv39',
-        'top_module': 'cva6',
+        'target_cfg': 'profile_rva20s64',
+        'top_module': 'cva6_example_axi',
         'flist': ['core/Flist.cva6'],
     },
-    # 64-bit HPDcache — exercises the entirely different HPDcache subsystem RTL
+    # Exercise write-back instead of the baseline write-through policy.
     {
         'name': 'cva6_cv64a6_imafdc_sv39_hpdcache',
-        'description': 'CVA6 64-bit RV64GC, Sv39, HPDcache',
-        'target_cfg': 'cv64a6_imafdc_sv39_hpdcache',
-        'top_module': 'cva6',
+        'description': 'CVA6 64-bit RV64GC, Sv39, write-back HPDcache',
+        'target_cfg': 'profile_perf64_axi',
+        'top_module': 'cva6_example_axi',
         'flist': ['core/Flist.cva6'],
     },
     # 64-bit H-extension — hypervisor adds two-stage MMU, new CSRs
     {
         'name': 'cva6_cv64a6_imafdch_sv39',
         'description': 'CVA6 64-bit RV64GC + H-extension, Sv39',
-        'target_cfg': 'cv64a6_imafdch_sv39',
-        'top_module': 'cva6',
+        'target_cfg': 'profile_rva23s64',
+        'top_module': 'cva6_example_axi',
         'flist': ['core/Flist.cva6'],
     },
     # 32-bit — different XLEN, Sv32 MMU, no FPU
     {
         'name': 'cva6_cv32a6_imac_sv32',
         'description': 'CVA6 32-bit RV32IMAC, Sv32 MMU',
-        'target_cfg': 'cv32a6_imac_sv32',
-        'top_module': 'cva6',
+        'target_cfg': 'fpga_linux_cv32a6',
+        'top_module': 'cva6_example_axi',
         'flist': ['core/Flist.cva6'],
     },
     # Testbench — APU wrapper, AXI, peripherals, RVFI
     {
-        'name': 'cva6_tb_cv64a6_imafdc_sv39',
-        'description': 'CVA6 64-bit testharness with SoC peripherals',
-        'top_module': 'ariane_testharness',
-        'use_makefile': True,
+        'name':
+        'cva6_tb_cv64a6_imafdc_sv39',
+        'description':
+        'CVA6 64-bit testharness with SoC peripherals',
+        'top_module':
+        'ariane_testharness',
+        'target_cfg':
+        'profile_rva20s64',
+        'flist': [
+            'config/target/profile_rva20s64/Flist.cva6',
+            'verif/tb/core/Flist.testharness'
+        ],
+        'defines': ['VERILATOR', 'PRELOAD=1'],
     },
 ]
 
 env_vars = {
     '${CVA6_REPO_DIR}': ariane_path,
-    '${HPDCACHE_DIR}': hpdcache_path,
+    '${HPDCACHE_DIR}': str(hpdcache_path),
     '${CVA6_TB_DIR}': os.path.join(ariane_path, 'verif', 'tb', 'core'),
 }
 
@@ -110,10 +148,16 @@ def process_filelist(flist_path, target_cfg, incdirs, defines, sources):
             if not line or line.startswith('//'):
                 continue
 
+            is_target_config = '${TARGET_CFG}' in line
             line = expand_vars(line, target_cfg)
+            if is_target_config and not os.path.isfile(line):
+                raise FileNotFoundError(line)
 
             if line.startswith('+incdir+'):
-                incdirs.add(line.partition('+incdir+')[2])
+                directory = line.partition('+incdir+')[2]
+                # Spike's disassembler headers are for the C++ harness only.
+                if not directory.startswith('${SPIKE_INSTALL_DIR}/'):
+                    incdirs.add(directory)
             elif line.startswith('+define+'):
                 defines.add(line.partition('+define+')[2])
             elif line.startswith('-F'):
@@ -123,62 +167,14 @@ def process_filelist(flist_path, target_cfg, incdirs, defines, sources):
                         nested, target_cfg, incdirs, defines, sources)
             elif re.search(r'\.(sv|v)$', line):
                 if os.path.isfile(line):
-                    sources.append(line)
-
-
-def get_verilate_command_sources():
-    """Use make -pn to get the expanded verilate_command, then extract
-    sources, incdirs, defines, and top_module from it."""
-    main_path = os.path.abspath(os.getcwd())
-    os.chdir(ariane_path)
-    os.environ['RISCV'] = "./"
-
-    M = make_vars(origin=['makefile'])
-    os.chdir(main_path)
-
-    try:
-        ver_cmd = M['makefile']['verilate_command']
-    except KeyError:
-        print("Warning: verilate_command not found in Makefile")
-        return [], set(), set(), 'ariane_testharness'
-
-    incdirs = set()
-    defines = set()
-    sources = []
-    top_module = 'ariane_testharness'
-    seen = set()
-
-    # Verilator auto-defines VERILATOR; add it for other tools (e.g. slang)
-    # that don't. This controls ifdef guards for UVM includes, mock UART, etc.
-    defines.add('VERILATOR')
-
-    tokens = iter(ver_cmd.split())
-    for tok in tokens:
-        tok = tok.strip()
-        if tok.startswith('+incdir+'):
-            incdirs.add(tok.partition('+incdir+')[2])
-        elif tok.startswith('+define+'):
-            d = tok.partition('+define+')[2]
-            if d:
-                defines.add(d)
-        elif tok == '-f':
-            flist = next(tokens, '').strip()
-            flist_path = os.path.join(ariane_path, flist)
-            if os.path.isfile(flist_path):
-                process_filelist(
-                    flist_path, 'cv64a6_imafdc_sv39', incdirs, defines,
-                    sources)
-                seen.update(sources)
-        elif tok == '--top-module':
-            top_module = next(tokens, top_module).strip()
-        elif re.search(r'\.(sv|v)$', tok):
-            path = tok if os.path.isabs(tok) else os.path.join(
-                ariane_path, tok)
-            if os.path.isfile(path) and path not in seen:
-                sources.append(path)
-                seen.add(path)
-
-    return sources, incdirs, defines, top_module
+                    if line.endswith('/axi2apb_wrap.sv'):
+                        apb = root / 'corev_apu/fpga/src/apb/src'
+                        sources.extend(
+                            [
+                                str(apb / 'apb_pkg.sv'),
+                                str(apb / 'apb_intf.sv')
+                            ])
+                    sources.append(overrides.get(line, line))
 
 
 test_dir = os.path.join(tests_dir, 'generated', tests_subdir)
@@ -186,24 +182,13 @@ os.makedirs(test_dir, exist_ok=True)
 
 for entry in lists:
     incdirs = set()
-    defines = set()
+    defines = set(entry.get('defines', []))
     sources = []
 
-    if entry.get('use_makefile'):
-        sources, incdirs, defines, top = get_verilate_command_sources()
-        entry['top_module'] = top
-    else:
-        for flist in entry['flist']:
-            flist_path = os.path.join(ariane_path, flist)
-            if not os.path.isfile(flist_path):
-                print(f"Warning: flist not found: {flist_path}, skipping")
-                continue
-            process_filelist(
-                flist_path, entry['target_cfg'], incdirs, defines, sources)
-
-    if not sources:
-        print(f"Warning: no sources for {entry['name']}, skipping")
-        continue
+    for flist in entry['flist']:
+        process_filelist(
+            os.path.join(ariane_path, flist), entry['target_cfg'], incdirs,
+            defines, sources)
 
     test_file = os.path.join(test_dir, entry['name'] + '.sv')
 
@@ -212,7 +197,7 @@ for entry in lists:
             templ.format(
                 name=entry['name'],
                 description=entry['description'],
-                files=' '.join(sources),
+                files=' '.join(dict.fromkeys(sources)),
                 incdirs=' '.join(sorted(incdirs)),
                 defines=' '.join(sorted(defines)),
                 top_module=entry['top_module'],

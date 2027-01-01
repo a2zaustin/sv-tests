@@ -42,7 +42,7 @@ class env extends uvm_env;
     begin
       obj.randomize();
 
-      if(b > 5 && b < 12) begin
+      if(obj.b > 5 && obj.b < 12) begin
         `uvm_info("RESULT", $sformatf("obj.b = %0d SUCCESS", obj.b), UVM_LOW);
       end else begin
         `uvm_error("RESULT", $sformatf("obj.b = %0d FAILED", obj.b));

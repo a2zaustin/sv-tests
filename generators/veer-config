@@ -20,17 +20,17 @@ variants = [
         "description": "Full VeeR EL2 core test",
         "top_module": "tb_top",
         "tags": "veer-el2",
-        "compatible-runners": "verilator slang",
+        "compatible-runners": "verilator slang svcompiler",
         "type": "parsing elaboration simulation_without_run",
     },
     {
         "test_type": "synth",
         "name": "veer-el2",
         "description": "Full VeeR EL2 core test",
-        "top_module": "veer-el2_wrapper",
+        "top_module": "el2_veer_wrapper",
         "tags": "veer-el2",
         "compatible-runners":
-        "yosys-synlig yosys yosys-sv zachjs-sv2v icarus moore moore-parse odin sv-parser tree-sitter-verilog verible verible_extractor Surelog slang-parse",
+        "yosys-synlig yosys yosys-sv zachjs-sv2v icarus moore moore-parse odin sv-parser tree-sitter-verilog verible verible_extractor Surelog slang-parse svcompiler",
         "type": "parsing elaboration",
     },
 ]
@@ -66,10 +66,10 @@ for v in variants:
     tags = v["tags"]
     compatible_runners = v["compatible-runners"]
     type = v["type"]
-    include_dir = os.path.abspath(
-        os.path.join(third_party_dir, "cores", name, "design", "include"))
-    testbench_dir = os.path.abspath(
-        os.path.join(third_party_dir, "cores", name, "testbench"))
+    root = os.path.abspath(os.path.join(third_party_dir, "cores", name))
+    include_dir = os.path.join(root, "design", "include")
+    lib_dir = os.path.join(root, "design", "lib")
+    testbench_dir = os.path.join(root, "testbench")
     build_dir = os.path.abspath(
         os.path.join(
             tests_dir, "generated", "veer-config", name + "_" + test_type))
@@ -77,8 +77,8 @@ for v in variants:
     os.makedirs(build_dir, exist_ok=True)
 
     # Generate VeeR config headers
-    veer_config = os.path.join(
-        third_party_dir, "cores", name, "configs", "veer.config")
+    os.environ["RV_ROOT"] = root
+    veer_config = os.path.join(root, "configs", "veer.config")
     ret = subprocess.run([veer_config], capture_output=True)
 
     if ret.returncode != 0:
@@ -104,25 +104,41 @@ for v in variants:
                 sources += os.path.abspath(os.path.join(dirpath, f)) + " "
 
     # Setup simulation specific sources and verilator args
-    incdirs = build_dir + " " + include_dir
+    incdirs = " ".join((build_dir, include_dir, lib_dir))
     extra_args = ""
     if test_type == "sim":
         incdirs += " " + testbench_dir
-        for (dirpath, dirnames,
-             filenames) in os.walk(os.path.join(third_party_dir, "cores", name,
-                                                "testbench")):
-            if 'uvm' in dirnames:
-                # Skip uvm dir as it uses a custom Makefile
-                dirnames.remove('uvm')
+        # testbench/flist supplies both ordinary sources and -v libraries.
+        with open(os.path.join(testbench_dir, "flist")) as flist:
+            for line in flist:
+                path = line.strip().removeprefix("-v ")
+                if path.startswith("$RV_ROOT/testbench/"):
+                    sources += os.path.expandvars(path) + " "
 
-            for f in filenames:
-                if 'axi_crossbar_wrap_2x1' in f:
-                    # Skip this file as it's unused without a specific define
-                    # and contains invalid syntax that can cause tools to fail
-                    continue
-
-                if f.endswith(("sv", "v")):
-                    sources += os.path.abspath(os.path.join(dirpath, f)) + " "
+        # TBFILES in tools/Makefile for the default RTL configuration
+        # (TMR_TB=0, GATELEVEL=0, no TB_ICACHE_FAULT_INJ).
+        tbfiles = (
+            "tb_top_if.sv",
+            "tb_top_pkg.sv",
+            top_module + ".sv",
+            "ahb_sif.sv",
+            "axi_sif.sv",
+            "jtagdpi/jtagdpi.sv",
+            "ahb_lite_2to1_mux.sv",
+            "ahb_lsu_dma_bridge.sv",
+            "axi4_mux/axi_crossbar_wrap_2x1.v",
+            "axi4_mux/arbiter.v",
+            "axi4_mux/axi_crossbar_addr.v",
+            "axi4_mux/axi_crossbar_rd.v",
+            "axi4_mux/axi_crossbar.v",
+            "axi4_mux/axi_crossbar_wr.v",
+            "axi4_mux/axi_register_rd.v",
+            "axi4_mux/axi_register_wr.v",
+            "axi4_mux/priority_encoder.v",
+        )
+        for f in tbfiles:
+            sources += os.path.join(testbench_dir, f) + " "
+        incdirs += " " + os.path.join(testbench_dir, "axi4_mux")
 
         extra_args += ":runner_verilator_flags:"
         extra_args += " -CFLAGS -I" + build_dir
@@ -147,5 +163,5 @@ for v in variants:
     with open(test_file, "w") as tf:
         tf.write(
             templ.format(
-                name, description, sources, incdirs, top_module, tags,
-                compatible_runners, type, extra_args))
+                name + "-" + test_type, description, sources, incdirs,
+                top_module, tags, compatible_runners, type, extra_args))

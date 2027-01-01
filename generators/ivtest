@@ -385,6 +385,9 @@ ivtest_file_exclude = [
     'pr1909940b',
     # Uses '==?' operator between 'string' and logic vector types, not allowed by LRM, commercial tools fail on this
     'sv_param_string_compare',
+    # Expects an error for an always procedure without timing control. It loops
+    # forever, but the LRM (9.2.2.1) does not forbid it.
+    'no_if_statement',
 ]
 
 ivtest_extra_args = {
@@ -396,6 +399,9 @@ ivtest_extra_args = {
     'pow_ca_signed': ':runner_verilator_flags: --converge-limit 1000000',
     'pow_ca_unsigned': ':runner_verilator_flags: --converge-limit 1000000',
 }
+
+# Tests that use "logic" although their list entry has no generation flag.
+ivtest_systemverilog = ['br_gh1178b', 'br_gh1178c']
 
 ivtest_dir = os.path.abspath(
     os.path.join(third_party_dir, "tools", "icarus", "ivtest"))
@@ -454,6 +460,14 @@ for l in ivtest_lists:
             extra_args = ''
             if name in ivtest_extra_args:
                 extra_args += ivtest_extra_args[name]
+
+            # Sources outside the SystemVerilog lists and without a SystemVerilog
+            # generation flag are Verilog, where words such as "bit" and "do"
+            # are ordinary names.
+            if (list_filename not in ('regress-sv', 'regress-fsv')
+                    and not re.search(r'-g20(05-sv|09|12)', line[1])
+                    and name not in ivtest_systemverilog):
+                extra_args += '\n:runner_svcompiler_flags: --std 1364-2005'
 
             tests.append(
                 (
