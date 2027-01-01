@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# Copyright (C) 2020 The SymbiFlow Authors.
+#
+# Use of this source code is governed by a ISC-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/ISC
+#
+# SPDX-License-Identifier: ISC
+"""Make a single HTML file with graphs of the results of tools/perf-bench."""
+
+import argparse
+import json
+import os
+import sys
+from statistics import median
+
+import jinja2
+
+
+def compact(result):
+    """Data for the page: one row for each run, with medians"""
+    names = sorted(result['tests'])
+    index = {name: i for i, name in enumerate(names)}
+    tests = [dict(result['tests'][name], path=name) for name in names]
+    runs = []
+    for run in result['runs']:
+        row = dict(t=index[run['test']], k=run['tool'], p=run['phase'])
+        if run['ok']:
+            row.update(
+                wall=median(run['wall']),
+                cpu=median(run['cpu']),
+                rss=run['rss'])
+        else:
+            row['bad'] = run['reason']
+        runs.append(row)
+
+    startup = {
+        tool: {
+            phase: median(run['wall'])
+            for phase, run in phases.items()
+            if run and run['ok']
+        }
+        for tool, phases in result['startup'].items()
+    }
+    return dict(result, tests=tests, runs=runs, startup=startup)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('-i', '--input', default='out/perf/perf.json')
+    parser.add_argument('--template', default='conf/report/perf-template.html')
+    parser.add_argument('-o', '--out', default='out/perf/index.html')
+    args = parser.parse_args()
+
+    with open(args.input) as f:
+        result = json.load(f)
+    if 'svcompiler' not in result['tools']:
+        sys.exit(f'{args.input} has no results of svcompiler')
+    if len(result['tools']) < 2:
+        sys.exit(f'{args.input} has no other tool to compare with')
+
+    # "<" could end the script element that holds the data.
+    data = json.dumps(compact(result), separators=(',', ':'))
+    data = data.replace('<', '\\u003c')
+
+    with open(args.template) as f:
+        template = jinja2.Environment(autoescape=True).from_string(f.read())
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, 'w') as f:
+        f.write(template.render(result=result, data=data))
+    print(f'wrote {os.path.abspath(args.out)}', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()

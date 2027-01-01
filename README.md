@@ -47,6 +47,18 @@ If you don't want to generate the report file, but are interested in just runnin
 make tests
 ```
 
+## Comparing the speed of svcompiler
+
+The times in the report are not made for comparing tools: each test runs once, in the highest mode that the tool supports, which may include a simulation. To measure only parsing and elaboration, build svcompiler and the tools to compare it with, generate the tests, and run:
+
+```bash
+make perf PERF_FLAGS="--sample 25"
+```
+
+This runs each phase on its own, one process at a time, and writes a page with graphs to `out/perf/index.html`. It needs a C compiler, and a machine that is otherwise idle. `--sample 25` takes all cores, but only a quarter of the other tests. `--tools` and `--filter` select tools and tests; `tools/perf-bench --help` lists all options.
+
+To make the page again from earlier results, run `tools/perf-dashboard`.
+
 ## Adding new test cases
 
 Adding a new test case is a two step process.

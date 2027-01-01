@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>svcompiler performance</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9; --panel: #fff; --fg: #20242b; --muted: #636b78; --line: #dde1e7;
+  --c-svcompiler: #1226aa; --c-svcompiler-cache: #7f8ff0; --c-slang: #d9480f;
+  --c-surelog: #2b8a3e; --c-verilator: #9c36b5; --c-icarus: #0b7285;
+  --c-sv-parser: #b08900; --c-verible: #c2255c; --c-tree-sitter: #6b7280;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171b; --panel: #1e2127; --fg: #e6e8ec; --muted: #9aa3b0; --line: #343a44;
+    --c-svcompiler: #7c94ff; --c-svcompiler-cache: #b9c4ff; --c-slang: #ff8a4c;
+    --c-surelog: #5fca75; --c-verilator: #d48af0; --c-icarus: #45bfd3;
+    --c-sv-parser: #e5bd3a; --c-verible: #f2749f; --c-tree-sitter: #a3abb8;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, sans-serif; }
+header, main { max-width: 1320px; margin: 0 auto; padding: 0 20px; }
+header { padding-top: 20px; }
+h1 { font-size: 22px; margin: 0; }
+h2 { font-size: 16px; margin: 0; }
+p { margin: 4px 0 0; }
+.muted, .panel > p { color: var(--muted); font-size: 13px; }
+nav { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line); margin-top: 12px; }
+nav > div { max-width: 1320px; margin: 0 auto; padding: 10px 20px; display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; }
+fieldset { border: 0; padding: 0; margin: 0; display: flex; gap: 10px; align-items: center; }
+legend { float: left; padding: 0 4px 0 0; color: var(--muted); }
+select { font: inherit; padding: 2px 4px; }
+main { padding-top: 16px; padding-bottom: 40px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; min-width: 0; }
+.wide { grid-column: 1 / -1; }
+@media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+svg { display: block; width: 100%; height: auto; margin-top: 8px; }
+svg text { fill: var(--fg); font-size: 12px; }
+svg .tick { fill: var(--muted); font-size: 11px; }
+svg .grid { stroke: var(--line); }
+svg .ref { stroke: var(--muted); stroke-dasharray: 4 3; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 8px; font-size: 12px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; }
+.scroll { overflow: auto; max-height: 460px; margin-top: 8px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 500; }
+th button { all: unset; cursor: pointer; }
+th button:focus-visible { outline: 2px solid var(--c-svcompiler); }
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.path { overflow-wrap: anywhere; }
+#tip { position: fixed; z-index: 3; pointer-events: none; background: var(--fg); color: var(--bg); padding: 6px 9px; border-radius: 5px; font-size: 12px; max-width: 420px; white-space: pre-line; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header>
+  <h1>svcompiler performance: parsing and elaboration</h1>
+  <p class="muted">
+    Measured {{ result.date }} at sv-tests {{ result.revision }} on {{ result.machine.cpu }}
+    ({{ result.machine.threads }} threads, {{ result.machine.system }}).
+    One process at a time, median of up to {{ result.repeat }} runs after a warm-up run.
+    Legal code only, no simulation.
+    {% if result.sample < 100 %}All cores, and a fixed {{ result.sample|round(1) }}% sample of the other tests.{% endif %}
+  </p>
+</header>
+<nav><div>
+  <fieldset id="phase"><legend>Phase</legend>
+    <label><input type="radio" name="phase" value="parsing"> Parse</label>
+    <label><input type="radio" name="phase" value="elaboration" checked> Parse + elaborate</label>
+  </fieldset>
+  <fieldset id="metric"><legend>Measure</legend>
+    <label><input type="radio" name="metric" value="wall" checked> Wall time</label>
+    <label><input type="radio" name="metric" value="cpu"> CPU time</label>
+    <label><input type="radio" name="metric" value="rss"> Peak memory</label>
+  </fieldset>
+  <label>Compare with <select id="rival"></select></label>
+  <label>Tests <select id="corpus">
+    <option value="">all</option>
+    <option value="cores">cores</option>
+    <option value="uvm">UVM</option>
+    <option value="imported">imported suites</option>
+    <option value="language">language chapters</option>
+  </select></label>
+  <label>Size <select id="size">
+    <option value="0">any</option>
+    <option value="100">100+ lines</option>
+    <option value="1000">1,000+ lines</option>
+    <option value="5000" selected>5,000+ lines</option>
+    <option value="20000">20,000+ lines</option>
+  </select></label>
+</div></nav>
+<main>
+  <section class="panel wide">
+    <h2 id="ratio-title"></h2>
+    <p>Geometric mean of each tool's result divided by svcompiler's, over the tests both accept. The thin line spans the 10th to the 90th percentile. Right of 1× the tool needs more than svcompiler.</p>
+    <div id="ratio"></div>
+  </section>
+  <section class="panel">
+    <h2 id="scatter-title"></h2>
+    <p>One dot for each test. Above the diagonal svcompiler needs less.</p>
+    <div id="scatter"></div>
+  </section>
+  <section class="panel">
+    <h2 id="scale-title"></h2>
+    <p id="scale-note"></p>
+    <div id="scale"></div>
+  </section>
+  <section class="panel wide">
+    <h2 id="designs-title"></h2>
+    <p>Full designs, largest first. A missing dot means that the tool has no result: it refuses the design, needs more than {{ result.memory }} GiB, or was not run on it.</p>
+    <div id="designs"></div>
+  </section>
+  <section class="panel wide">
+    <h2>Where the time goes</h2>
+    <p id="split-note"></p>
+    <div id="split"></div>
+  </section>
+  <section class="panel wide">
+    <h2 id="tests-title"></h2>
+    <p>Click a heading to sort. The first 200 rows are shown.</p>
+    <div class="scroll" id="tests"></div>
+  </section>
+  <section class="panel wide">
+    <h2>Tools</h2>
+    <p>Startup is the time for an empty module. Small tests measure little else. Tests that a tool refuses are left out of its comparisons.</p>
+    <div class="scroll" id="tools"></div>
+  </section>
+  <section class="panel wide">
+    <h2 id="refused-title"></h2>
+    <p>Legal code without a svcompiler time in this phase, so absent from the graphs above.</p>
+    <div class="scroll" id="refused"></div>
+  </section>
+</main>
+<div id="tip" hidden></div>
+<script>
+'use strict';
+const DATA = {{ data|safe }};
+const OWN = 'svcompiler';
+const TOOLS = Object.keys(DATA.tools);
+const $ = id => document.getElementById(id);
+const color = k => `var(--c-${k})`;
+const label = k => DATA.tools[k].label;
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'})[c]);
+
+// phase -> tool -> test number -> run
+const RUNS = {parsing: {}, elaboration: {}};
+for (const phase in RUNS) for (const k of TOOLS) RUNS[phase][k] = new Map();
+for (const r of DATA.runs) RUNS[r.p][r.k].set(r.t, r);
+
+const sig = x => x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2);
+const time = s => s >= 1 ? sig(s) + ' s' : sig(s * 1e3) + ' ms';
+const mem = m => m >= 1024 ? sig(m / 1024) + ' GiB' : sig(m) + ' MiB';
+const count = n => n.toLocaleString('en-US');
+const ratio = x => (x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2)) + '×';
+const state = () => ({
+  phase: document.querySelector('[name=phase]:checked').value,
+  metric: document.querySelector('[name=metric]:checked').value,
+  rival: $('rival').value, corpus: $('corpus').value, size: +$('size').value
+});
+const METRIC = {wall: 'wall time', cpu: 'CPU time', rss: 'peak memory'};
+const PHASE = {parsing: 'parsing', elaboration: 'parsing and elaboration'};
+const format = s => s.metric === 'rss' ? mem : time;
+
+function inScope(t, s) {
+  const test = DATA.tests[t];
+  return (!s.corpus || test.corpus === s.corpus) && test.lines >= s.size;
+}
+// Tools without a preprocessor see less code where files include others.
+const sameInput = (t, k) => DATA.tools[k].includes || DATA.tests[t].bytes === DATA.tests[t].listed_bytes;
+// A CPU time can be below the resolution of the clock.
+const value = (r, metric) => r && !r.bad && r[metric] > 0 ? r[metric] : null;
+
+function pairs(k, s) {
+  const result = [];
+  for (const [t, r] of RUNS[s.phase][k]) {
+    const y = value(r, s.metric), x = value(RUNS[s.phase][OWN].get(t), s.metric);
+    if (x !== null && y !== null && inScope(t, s) && sameInput(t, k)) result.push({t, x, y});
+  }
+  return result;
+}
+function summary(points) {
+  const logs = points.map(p => Math.log(p.y / p.x)).sort((a, b) => a - b);
+  if (!logs.length) return null;
+  const at = q => Math.exp(logs[Math.round(q * (logs.length - 1))]);
+  return {n: logs.length, low: at(0.1), high: at(0.9),
+    mean: Math.exp(logs.reduce((a, b) => a + b) / logs.length)};
+}
+
+function logScale(values, from, to) {
+  let lo = Math.log10(Math.min(...values)), hi = Math.log10(Math.max(...values));
+  const pad = Math.max((hi - lo) * 0.04, 0.05);
+  lo -= pad; hi += pad;
+  const scale = v => from + (Math.log10(v) - lo) / (hi - lo) * (to - from);
+  let steps = hi - lo > 2.5 ? [1] : hi - lo > 1 ? [1, 3] : [1, 1.5, 2, 3, 5, 7];
+  scale.ticks = [];
+  for (let e = Math.floor(lo); e <= hi; e++)
+    for (const m of steps) {
+      const v = m * 10 ** e;
+      if (Math.log10(v) >= lo && Math.log10(v) <= hi) scale.ticks.push(v);
+    }
+  return scale;
+}
+const tickTime = s => s >= 1 ? +s.toPrecision(2) + ' s' : +(s * 1e3).toPrecision(2) + ' ms';
+const tickMem = m => m >= 1024 ? +(m / 1024).toPrecision(2) + ' GiB' : +m.toPrecision(2) + ' MiB';
+const tickFormat = s => s.metric === 'rss' ? tickMem : tickTime;
+const svg = (w, h, body, name) => `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(name)}">${body}</svg>`;
+const empty = '<p class="muted">No tests match this selection.</p>';
+const legend = keys => '<div class="legend">' + keys.map(k => `<span><i style="background:${color(k)}"></i>${esc(label(k))}</span>`).join('') + '</div>';
+const tipFor = text => `data-tip="${esc(text)}"`;
+
+function drawRatio(s) {
+  $('ratio-title').textContent = `Relative ${METRIC[s.metric]} for ${PHASE[s.phase]}`;
+  const rows = TOOLS.filter(k => k !== OWN)
+    .map(k => ({k, ...summary(pairs(k, s))})).filter(r => r.n).sort((a, b) => a.mean - b.mean);
+  if (!rows.length) return empty;
+  const W = 1240, L = 190, R = 190, H = rows.length * 34 + 34;
+  const x = logScale([1, ...rows.flatMap(r => [r.low, r.high, r.mean])], L, W - R);
+  let out = '';
+  for (const v of x.ticks) out += `<line class="grid" x1="${x(v)}" x2="${x(v)}" y1="4" y2="${H - 26}"/><text class="tick" x="${x(v)}" y="${H - 8}" text-anchor="middle">${+v.toPrecision(2)}×</text>`;
+  out += `<line class="ref" x1="${x(1)}" x2="${x(1)}" y1="0" y2="${H - 26}"/>`;
+  rows.forEach((r, i) => {
+    const y = i * 34 + 20, a = Math.min(x(1), x(r.mean)), b = Math.max(x(1), x(r.mean));
+    out += `<g ${tipFor(`${label(r.k)}\n${ratio(r.mean)} svcompiler on ${count(r.n)} tests\n10th to 90th percentile: ${ratio(r.low)} to ${ratio(r.high)}`)}>
+      <rect x="0" y="${y - 16}" width="${W}" height="32" fill="transparent"/>
+      <text x="${L - 12}" y="${y + 4}" text-anchor="end">${esc(label(r.k))}</text>
+      <rect x="${a}" y="${y - 9}" width="${b - a}" height="18" fill="${color(r.k)}" opacity=".8"/>
+      <line x1="${x(r.low)}" x2="${x(r.high)}" y1="${y}" y2="${y}" stroke="var(--fg)"/>
+      <text x="${W - R + 14}" y="${y + 4}">${ratio(r.mean)}  (${count(r.n)} tests)</text></g>`;
+  });
+  return svg(W, H, out, $('ratio-title').textContent);
+}
+
+function axes(x, y, W, H, L, B, fx, fy, nx, ny) {
+  let out = '';
+  for (const v of x.ticks) out += `<line class="grid" x1="${x(v)}" x2="${x(v)}" y1="10" y2="${H - B}"/><text class="tick" x="${x(v)}" y="${H - B + 16}" text-anchor="middle">${fx(v)}</text>`;
+  for (const v of y.ticks) out += `<line class="grid" x1="${L}" x2="${W - 10}" y1="${y(v)}" y2="${y(v)}"/><text class="tick" x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${fy(v)}</text>`;
+  return out + `<text x="${(L + W) / 2}" y="${H - 6}" text-anchor="middle">${esc(nx)}</text><text transform="translate(13 ${(H - B) / 2}) rotate(-90)" text-anchor="middle">${esc(ny)}</text>`;
+}
+
+function drawScatter(s) {
+  $('scatter-title').textContent = `svcompiler against ${label(s.rival)}: ${METRIC[s.metric]}`;
+  const points = pairs(s.rival, s);
+  if (!points.length) return empty;
+  const W = 620, H = 470, L = 74, B = 44, f = format(s), tf = tickFormat(s);
+  const all = points.flatMap(p => [p.x, p.y]);
+  const x = logScale(all, L, W - 10), y = logScale(all, H - B, 10);
+  let out = axes(x, y, W, H, L, B, tf, tf, 'svcompiler', label(s.rival));
+  out += `<line class="ref" x1="${L}" y1="${H - B}" x2="${W - 10}" y2="10"/>`;
+  for (const p of points) out += `<circle cx="${x(p.x).toFixed(1)}" cy="${y(p.y).toFixed(1)}" r="3.5" fill="${color(p.y >= p.x ? OWN : s.rival)}" opacity=".6" ${tipFor(`${DATA.tests[p.t].path}\n${count(DATA.tests[p.t].lines)} lines\nsvcompiler ${f(p.x)}, ${label(s.rival)} ${f(p.y)}`)}/>`;
+  const wins = points.filter(p => p.y > p.x).length;
+  return svg(W, H, out, $('scatter-title').textContent) + `<p class="muted">svcompiler needs less in ${count(wins)} of ${count(points.length)} tests.</p>`;
+}
+
+function drawScale(s) {
+  $('scale-title').textContent = `${METRIC[s.metric][0].toUpperCase()}${METRIC[s.metric].slice(1)} by source size`;
+  const points = pairs(s.rival, s).filter(p => DATA.tests[p.t].lines > 0);
+  if (!points.length) { $('scale-note').textContent = ''; return empty; }
+  const lines = points.reduce((n, p) => n + DATA.tests[p.t].lines, 0);
+  const rate = axis => count(Math.round(lines / points.reduce((n, p) => n + p[axis], 0) / 1000));
+  $('scale-note').textContent = s.metric === 'rss' ? 'Lines include every included file once.' :
+    `Lines include every included file once. Over all shared tests: svcompiler ${rate('x')} and ${label(s.rival)} ${rate('y')} thousand lines per second.`;
+  const W = 620, H = 470, L = 74, B = 44, f = format(s);
+  const x = logScale(points.map(p => DATA.tests[p.t].lines), L, W - 10);
+  const y = logScale(points.flatMap(p => [p.x, p.y]), H - B, 10);
+  const tickLines = v => v >= 1e6 ? +(v / 1e6).toPrecision(2) + 'M' : v >= 1e3 ? +(v / 1e3).toPrecision(2) + 'k' : +v.toPrecision(2);
+  let out = axes(x, y, W, H, L, B, tickLines, tickFormat(s), 'lines of source', METRIC[s.metric]);
+  for (const [axis, k] of [['y', s.rival], ['x', OWN]])
+    for (const p of points) out += `<circle cx="${x(DATA.tests[p.t].lines).toFixed(1)}" cy="${y(p[axis]).toFixed(1)}" r="3.5" fill="${color(k)}" opacity=".55" ${tipFor(`${DATA.tests[p.t].path}\n${count(DATA.tests[p.t].lines)} lines\n${label(k)} ${f(p[axis])}`)}/>`;
+  return svg(W, H, out, $('scale-title').textContent) + legend([OWN, s.rival]);
+}
+
+function drawDesigns(s) {
+  $('designs-title').textContent = `Cores: ${METRIC[s.metric]} for ${PHASE[s.phase]}`;
+  const keys = TOOLS.filter(k => DATA.tools[k].phases.includes(s.phase));
+  const rows = DATA.tests.map((test, t) => ({test, t})).filter(r => r.test.corpus === 'cores')
+    .map(r => ({...r, dots: keys.map(k => ({k, v: sameInput(r.t, k) ? value(RUNS[s.phase][k].get(r.t), s.metric) : null})).filter(d => d.v !== null)}))
+    .filter(r => r.dots.length).sort((a, b) => b.test.lines - a.test.lines);
+  if (!rows.length) return empty;
+  const W = 1240, L = 340, H = rows.length * 24 + 34, f = format(s), tf = tickFormat(s);
+  const x = logScale(rows.flatMap(r => r.dots.map(d => d.v)), L, W - 20);
+  let out = '';
+  for (const v of x.ticks) out += `<line class="grid" x1="${x(v)}" x2="${x(v)}" y1="4" y2="${H - 26}"/><text class="tick" x="${x(v)}" y="${H - 8}" text-anchor="middle">${tf(v)}</text>`;
+  rows.forEach((r, i) => {
+    const y = i * 24 + 16, xs = r.dots.map(d => x(d.v));
+    out += `<text x="${L - 14}" y="${y + 4}" text-anchor="end">${esc(r.test.name)} <tspan class="tick">${count(r.test.lines)} lines</tspan></text>
+      <line class="grid" x1="${Math.min(...xs)}" x2="${Math.max(...xs)}" y1="${y}" y2="${y}"/>`;
+    for (const d of [...r.dots].reverse()) out += `<circle cx="${x(d.v)}" cy="${y}" r="${d.k === OWN ? 7 : 5}" fill="${color(d.k)}" ${tipFor(`${r.test.name}\n${label(d.k)} ${f(d.v)}`)}/>`;
+  });
+  return svg(W, H, out, $('designs-title').textContent) + legend(keys);
+}
+
+function drawSplit(s) {
+  const metric = s.metric === 'cpu' ? 'cpu' : 'wall';
+  const keys = TOOLS.filter(k => DATA.tools[k].phases.length === 2 && (k === OWN || k === 'svcompiler-cache' || k === s.rival));
+  const both = (t, k) => value(RUNS.parsing[k].get(t), metric) !== null && value(RUNS.elaboration[k].get(t), metric) !== null;
+  const shared = DATA.tests.map((_, t) => t).filter(t => inScope(t, s) && keys.every(k => both(t, k)));
+  const other = keys.includes(s.rival) ? '' : ` ${label(s.rival)} has only one of the two phases and is not shown.`;
+  $('split-note').textContent = `Sum over the ${count(shared.length)} selected tests that all shown tools accept in both phases, as ${METRIC[metric]}. Elaboration is the run with elaboration less the run that only parses.${other}`;
+  if (!shared.length) return empty;
+  const rows = keys.map(k => {
+    const sum = phase => shared.reduce((n, t) => n + RUNS[phase][k].get(t)[metric], 0);
+    const parse = sum('parsing');
+    return {k, parse, rest: Math.max(0, sum('elaboration') - parse)};
+  });
+  const W = 1240, L = 190, R = 330, H = rows.length * 38 + 4;
+  const unit = (W - L - R) / Math.max(...rows.map(r => r.parse + r.rest));
+  let out = '';
+  rows.forEach((r, i) => {
+    const y = i * 38 + 6, a = r.parse * unit, b = r.rest * unit;
+    out += `<text x="${L - 12}" y="${y + 17}" text-anchor="end">${esc(label(r.k))}</text>
+      <rect x="${L}" y="${y}" width="${a}" height="26" fill="${color(r.k)}" opacity=".45"/>
+      <rect x="${L + a}" y="${y}" width="${b}" height="26" fill="${color(r.k)}"/>
+      <text x="${L + a + b + 10}" y="${y + 17}">parse ${time(r.parse)}, elaborate ${time(r.rest)}</text>`;
+  });
+  return svg(W, H, out, 'Time for parsing and for elaboration') + '<p class="muted">Pale: parsing. Solid: elaboration.</p>';
+}
+
+function table(columns, rows) {
+  return '<table><thead><tr>' + columns.map(c => `<th class="${c.num ? 'num' : ''}">${c.head}</th>`).join('') + '</tr></thead><tbody>' +
+    rows.map(r => '<tr>' + columns.map(c => `<td class="${c.num ? 'num' : c.path ? 'path' : ''}">${c.cell(r)}</td>`).join('') + '</tr>').join('') + '</tbody></table>';
+}
+
+let order = {key: 'diff', down: true};
+function drawTests(s) {
+  const f = format(s);
+  $('tests-title').textContent = `Tests by how much more svcompiler needs than ${label(s.rival)}`;
+  const rows = pairs(s.rival, s).map(p => ({...p, path: DATA.tests[p.t].path, lines: DATA.tests[p.t].lines, diff: p.x - p.y, factor: p.x / p.y}));
+  if (!rows.length) return empty;
+  const way = order.down ? -1 : 1;
+  rows.sort((a, b) => way * (a[order.key] < b[order.key] ? -1 : a[order.key] > b[order.key] ? 1 : 0));
+  const head = (key, text) => `<button type="button" data-sort="${key}">${esc(text)}${order.key === key ? order.down ? ' ↓' : ' ↑' : ''}</button>`;
+  return table([
+    {head: head('path', 'Test'), path: true, cell: r => esc(r.path)},
+    {head: head('lines', 'Lines'), num: true, cell: r => count(r.lines)},
+    {head: head('x', 'svcompiler'), num: true, cell: r => f(r.x)},
+    {head: head('y', label(s.rival)), num: true, cell: r => f(r.y)},
+    {head: head('diff', 'Difference'), num: true, cell: r => (r.diff < 0 ? '−' : '+') + f(Math.abs(r.diff))},
+    {head: head('factor', 'svcompiler / other'), num: true, cell: r => ratio(r.factor)}
+  ], rows.slice(0, 200));
+}
+
+function drawTools(s) {
+  const rows = TOOLS.filter(k => DATA.tools[k].phases.includes(s.phase)).map(k => {
+    const runs = [...RUNS[s.phase][k].values()].filter(r => inScope(r.t, s));
+    const bad = reason => runs.filter(r => r.bad === reason).length;
+    return {k, n: runs.length, ok: runs.filter(r => !r.bad).length, error: bad('error'), memory: bad('memory'), crash: bad('crash'), timeout: bad('timeout')};
+  });
+  return table([
+    {head: 'Tool', cell: r => `${esc(label(r.k))}${DATA.tools[r.k].note ? `<div class="muted">${esc(DATA.tools[r.k].note)}</div>` : ''}`},
+    {head: 'Version', cell: r => esc(`${DATA.tools[r.k].version} ${DATA.tools[r.k].commit ? `(${DATA.tools[r.k].commit})` : ''}`)},
+    {head: 'Startup', num: true, cell: r => DATA.startup[r.k][s.phase] ? time(DATA.startup[r.k][s.phase]) : '–'},
+    {head: 'Tests', num: true, cell: r => count(r.n)},
+    {head: 'Accepted', num: true, cell: r => r.n ? `${count(r.ok)} (${(r.ok / r.n * 100).toFixed(1)}%)` : '–'},
+    {head: 'Refused', num: true, cell: r => count(r.error)},
+    {head: `Over ${DATA.memory} GiB`, num: true, cell: r => count(r.memory)},
+    {head: 'Crashed', num: true, cell: r => count(r.crash)},
+    {head: 'Timed out', num: true, cell: r => count(r.timeout)}
+  ], rows);
+}
+
+function drawRefused(s) {
+  const rows = [...RUNS[s.phase][OWN].values()].filter(r => r.bad && inScope(r.t, s));
+  $('refused-title').textContent = `Not accepted by svcompiler: ${count(rows.length)}`;
+  if (!rows.length) return '<p class="muted">None in this selection.</p>';
+  return table([
+    {head: 'Test', path: true, cell: r => esc(DATA.tests[r.t].path)},
+    {head: 'Lines', num: true, cell: r => count(DATA.tests[r.t].lines)},
+    {head: 'Result', cell: r => esc(r.bad)}
+  ], rows);
+}
+
+function fillRivals() {
+  const s = state(), keys = TOOLS.filter(k => k !== OWN && DATA.tools[k].phases.includes(s.phase));
+  const keep = keys.includes(s.rival) ? s.rival : keys.includes('slang') ? 'slang' : keys[0];
+  $('rival').innerHTML = keys.map(k => `<option value="${k}"${k === keep ? ' selected' : ''}>${esc(label(k))}</option>`).join('');
+}
+function draw() {
+  fillRivals();
+  const s = state();
+  const views = {ratio: drawRatio, scatter: drawScatter, scale: drawScale, designs: drawDesigns, split: drawSplit, tests: drawTests, tools: drawTools, refused: drawRefused};
+  for (const id in views) $(id).innerHTML = views[id](s);
+  $('tip').hidden = true;
+}
+document.querySelector('nav').addEventListener('change', draw);
+$('tests').addEventListener('click', e => {
+  const key = e.target.closest('[data-sort]')?.dataset.sort;
+  if (!key) return;
+  order = {key, down: order.key === key ? !order.down : key !== 'path'};
+  $('tests').innerHTML = drawTests(state());
+});
+document.addEventListener('mousemove', e => {
+  const target = e.target.closest?.('[data-tip]'), tip = $('tip');
+  tip.hidden = !target;
+  if (!target) return;
+  tip.textContent = target.dataset.tip;
+  tip.style.left = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8) + 'px';
+  tip.style.top = Math.min(e.clientY + 14, innerHeight - tip.offsetHeight - 8) + 'px';
+});
+draw();
+</script>
+</body>
+</html>
