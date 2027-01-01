@@ -115,3 +115,12 @@
 [submodule "third_party/tools/xezim"]
 	path = third_party/tools/xezim
 	url = https://github.com/aionhw/xezim.git
+[submodule "third_party/tools/astli"]
+	path = third_party/tools/astli
+	url = https://github.com/fischeti/astli.git
+[submodule "third_party/tools/verilox"]
+	path = third_party/tools/verilox
+	url = https://github.com/ranaumarnadeem/verilox.git
+[submodule "third_party/tools/lazyverilog"]
+	path = third_party/tools/lazyverilog
+	url = https://github.com/lazyverilog/LazyVerilog.git
